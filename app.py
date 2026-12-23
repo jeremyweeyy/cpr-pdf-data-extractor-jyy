@@ -1,6 +1,5 @@
 import io
 import re
-from pathlib import Path
 
 import fitz
 import pandas as pd
@@ -12,231 +11,216 @@ from pytesseract import Output
 st.set_page_config(page_title="CPR PDF Data Extractor", page_icon="📊", layout="wide")
 
 COLUMNS = [
-    "Source PDF",
-    "Session / Participant Filename",
-    "CPR Score",
-    "Stopwatch Timing",
-    "Mean Depth",
-    "Total Compressions",
-    "Good Release (%)",
-    "Good Depth (%)",
-    "Average Rate",
-    "Total Ventilations",
-    "Average Volume",
-    "Longest Pause",
-    "Low Volume Count",
-    "Good Volume Count",
-    "High Volume Count",
+    "Source PDF", "Page", "Session / Participant Filename", "CPR Score", "Stopwatch Timing",
+    "Mean Depth", "Total Compressions", "Good Release (%)", "Good Depth (%)",
+    "Compression Error", "Average Rate", "Total Ventilations", "Average Volume",
+    "Longest Pause", "Low Volume", "Good Volume", "High Volume", "Check",
 ]
 
-# Label variants help the OCR parser find the metric even when punctuation differs.
-LABELS = {
-    "CPR Score": ["cpr score", "score"],
-    "Mean Depth": ["mean depth", "average depth"],
-    "Total Compressions": ["total compressions", "compressions"],
-    "Good Release (%)": ["good release", "correct release"],
-    "Good Depth (%)": ["good depth", "correct depth"],
-    "Average Rate": ["average rate", "mean rate", "compression rate"],
-    "Total Ventilations": ["total ventilations", "ventilations"],
-    "Average Volume": ["average volume", "mean volume"],
-    "Longest Pause": ["longest pause", "max pause"],
-    "Low Volume Count": ["low volume", "low"],
-    "Good Volume Count": ["good volume", "good"],
-    "High Volume Count": ["high volume", "high"],
+# field: (label printed on the report, where the value sits, expected format)
+FIELDS = {
+    "CPR Score": ("CPR Score", "above", r"\d{1,3}%?"),
+    "Mean Depth": ("Mean depth", "above", r"\d+ ?mm"),
+    "Total Compressions": ("total compressions", "left", r"\d+"),
+    "Good Release (%)": ("Good release", "left", r"\d{1,3}%"),
+    "Good Depth (%)": ("Good depth", "left", r"\d{1,3}%"),
+    "Average Rate": ("Average rate", "above", r"\d+ ?/min"),
+    "Total Ventilations": ("total ventilations", "left", r"\d+"),
+    "Average Volume": ("Average volume", "above", r"\d+ ?ml"),
+    "Longest Pause": ("Longest pause", "above", r"\d{2}:\d{2}"),
+    "Low Volume": ("Low volume", "above", r"\d+"),
+    "Good Volume": ("Good volume", "above", r"\d+"),
+    "High Volume": ("High volume", "above", r"\d+"),
 }
 
-NUM_RE = re.compile(r"(?<![A-Za-z])[-+]?\d+(?:[.,]\d+)?\s*(?:%|mm|cm|ml|mL|/min|bpm|s|sec)?", re.I)
-TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
+
+def clean(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
-def clean_word(s):
-    return re.sub(r"[^a-z0-9%]", "", str(s).lower())
+def group_rows(words):
+    """Group (x0, y0, x1, y1, text) words into lines, each sorted left to right."""
+    rows = []
+    for w in sorted(words, key=lambda w: (w[1] + w[3]) / 2):
+        if rows and abs((w[1] + w[3]) / 2 - (rows[-1][0][1] + rows[-1][0][3]) / 2) < 6:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    return [sorted(r) for r in rows]
 
 
-def word_boxes(data):
-    items = []
-    n = len(data["text"])
-    for i in range(n):
-        t = str(data["text"][i]).strip()
-        if not t:
-            continue
-        items.append({
-            "text": t,
-            "norm": clean_word(t),
-            "x": int(data["left"][i]),
-            "y": int(data["top"][i]),
-            "w": int(data["width"][i]),
-            "h": int(data["height"][i]),
-            "conf": float(data["conf"][i]) if str(data["conf"][i]).replace(".", "", 1).lstrip("-").isdigit() else -1,
-        })
-    return items
+def pdf_words(page):
+    return [tuple(w[:5]) for w in page.get_text("words")]
 
 
-def find_label(words, phrase):
-    target = [clean_word(x) for x in phrase.split()]
-    if not target:
-        return None
-    for i in range(len(words) - len(target) + 1):
-        seq = words[i:i + len(target)]
-        if [w["norm"] for w in seq] == target:
-            x0 = min(w["x"] for w in seq)
-            y0 = min(w["y"] for w in seq)
-            x1 = max(w["x"] + w["w"] for w in seq)
-            y1 = max(w["y"] + w["h"] for w in seq)
-            return (x0, y0, x1, y1)
+def ocr_words(page, dpi=300):
+    """Fallback for scanned pages. Positions are converted back to PDF points."""
+    scale = dpi / 72
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
+    d = pytesseract.image_to_data(img, output_type=Output.DICT, config="--psm 11")
+    return [
+        (d["left"][i] / scale, d["top"][i] / scale,
+         (d["left"][i] + d["width"][i]) / scale, (d["top"][i] + d["height"][i]) / scale,
+         d["text"][i].strip())
+        for i in range(len(d["text"])) if d["text"][i].strip()
+    ]
+
+
+def find_label(rows, label):
+    target = clean(label)
+    for row in rows:
+        for i in range(len(row)):
+            joined = ""
+            for j in range(i, len(row)):
+                joined += clean(row[j][4])
+                if joined == target:
+                    part = row[i:j + 1]
+                    box = (part[0][0], min(w[1] for w in part), part[-1][2], max(w[3] for w in part))
+                    return row, i, box
     return None
 
 
-def nearest_value(words, box, field):
-    if not box:
+def get_value(rows, label, where):
+    found = find_label(rows, label)
+    if not found:
         return ""
-    x0, y0, x1, y1 = box
-    candidates = []
-    for w in words:
-        # Ignore text forming the label itself.
-        if x0 <= w["x"] <= x1 and y0 <= w["y"] <= y1:
-            continue
-        if not NUM_RE.search(w["text"]):
-            continue
-        cx = w["x"] + w["w"] / 2
-        cy = w["y"] + w["h"] / 2
-        # Prefer values to the right on the same line, then values immediately below.
-        if cx >= x1 - 5 and abs(cy - (y0 + y1) / 2) < 65:
-            score = abs(cy - (y0 + y1) / 2) * 1.0 + max(0, cx - x1) * 0.12
-        elif cy >= y1 - 3 and cy - y1 < 110 and abs(cx - (x0 + x1) / 2) < 260:
-            score = 80 + (cy - y1) + abs(cx - (x0 + x1) / 2) * 0.15
-        else:
-            continue
-        candidates.append((score, w["text"]))
-    if not candidates:
+    row, i, (x0, y0, x1, y1) = found
+    if where == "left":
+        if i > 0 and x0 - row[i - 1][2] < 80:
+            return row[i - 1][4]
         return ""
-    return min(candidates, key=lambda x: x[0])[1]
+    best = []
+    for r in rows:
+        near = [w for w in r
+                if -4 <= y0 - w[3] < 25 and x0 - 10 <= (w[0] + w[2]) / 2 <= x1 + 10]
+        if near:
+            best = near  # rows run top to bottom, so the last match is the closest
+    return " ".join(w[4] for w in best)
 
 
-def ocr_page(page, dpi=220):
-    pix = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
-    img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
-    data = pytesseract.image_to_data(img, output_type=Output.DICT, config="--psm 11")
-    words = word_boxes(data)
-    text = pytesseract.image_to_string(img, config="--psm 11")
-    return words, text
+def ocr_volume_counts(page, rows, record):
+    """Lone digits are often skipped by full-page OCR, so read each one on its own."""
+    for field in ("Low Volume", "Good Volume", "High Volume"):
+        found = find_label(rows, field)
+        if record[field] or not found:
+            continue
+        x0, y0, x1, _ = found[2]
+        mid = (x0 + x1) / 2
+        clip = fitz.Rect(mid - 15, y0 - 27, mid + 15, y0 - 2)
+        pix = page.get_pixmap(matrix=fitz.Matrix(6, 6), clip=clip, alpha=False)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+        text = pytesseract.image_to_string(
+            img, config="--psm 7 -c tessedit_char_whitelist=0123456789").strip()
+        if text.isdigit():
+            record[field] = text
 
 
-def extract_record(pdf_name, page_number, page):
-    words, full_text = ocr_page(page)
+def parse_words(words, page=None):
+    rows = group_rows(words)
     record = {c: "" for c in COLUMNS}
+    problems = []
+
+    # Filename: the top line, leaving out the "Page 1 of 2" marker on the right.
+    if rows:
+        top = " ".join(w[4] for w in rows[0])
+        top = re.split(r"\s*(?:Page\s*)?\d+\s*of\s*\d+\s*$", top)[0]
+        record["Session / Participant Filename"] = re.sub(r"\s*_\s*", "_", top).strip()
+
+    # Stopwatch: the mm:ss that follows "CPR" on the session line.
+    for row in rows:
+        m = re.search(r"CPR\s+\D{0,4}?(\d{2}:\d{2})\b", " ".join(w[4] for w in row))
+        if m:
+            record["Stopwatch Timing"] = m.group(1)
+            break
+    if not record["Stopwatch Timing"]:
+        problems.append("Stopwatch Timing")
+
+    for field, (label, where, pattern) in FIELDS.items():
+        value = get_value(rows, label, where)
+        if re.fullmatch(pattern, value, re.I):
+            record[field] = value
+        else:
+            problems.append(field)
+
+    if page is not None:
+        ocr_volume_counts(page, rows, record)
+        problems = [f for f in problems if not record[f]]
+
+    record["Check"] = ", ".join(problems)
+    return record
+
+
+def extract_record(pdf_name, page_index, page):
+    words = pdf_words(page)
+    method = "PDF text"
+    if len(words) < 20:  # no usable text layer, so this is a scan
+        words, method = ocr_words(page), "OCR"
+    record = parse_words(words, page if method == "OCR" else None)
     record["Source PDF"] = pdf_name
-
-    # Capture a likely participant/session filename from the upper portion of the page.
-    upper = [w for w in words if w["y"] < 260]
-    upper_text = " ".join(w["text"] for w in sorted(upper, key=lambda z: (z["y"], z["x"])))
-    filename_match = re.search(r"[\w .()-]+?\.(?:pdf|csv|xlsx|jpg|png)", upper_text, re.I)
-    if filename_match:
-        record["Session / Participant Filename"] = filename_match.group(0).strip()
-    else:
-        # A readable header is a useful editable starting point when no literal filename is printed.
-        lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
-        record["Session / Participant Filename"] = lines[0][:100] if lines else ""
-
-    # Stopwatch time is usually printed near its icon, so use the first visible mm:ss token.
-    times = TIME_RE.findall(full_text)
-    if times:
-        record["Stopwatch Timing"] = times[0]
-
-    for field, variants in LABELS.items():
-        found = None
-        for variant in variants:
-            found = find_label(words, variant)
-            if found:
-                break
-        if found:
-            record[field] = nearest_value(words, found, field)
-
-    return record, full_text
+    record["Page"] = page_index + 1
+    log = f"Page {page_index + 1} ({method}): " + " ".join(w[4] for w in words)[:1200]
+    return record, log
 
 
 def process_pdf(upload):
-    raw = upload.getvalue()
-    doc = fitz.open(stream=raw, filetype="pdf")
     rows, logs = [], []
-    if len(doc) == 0:
-        return rows, ["The PDF contains no pages."]
-    # Each entry occupies two pages: process page 1, 3, 5, ...
-    for idx in range(0, len(doc), 2):
-        rec, text = extract_record(upload.name, idx + 1, doc[idx])
-        rows.append(rec)
-        logs.append(f"Page {idx + 1}: extracted one entry. OCR text preview: {text[:1200]}")
+    with fitz.open(stream=upload.getvalue(), filetype="pdf") as doc:
+        # Each entry occupies two pages: process pages 1, 3, 5, ...
+        for idx in range(0, len(doc), 2):
+            record, log = extract_record(upload.name, idx, doc[idx])
+            rows.append(record)
+            logs.append(log)
     return rows, logs
 
 
 st.title("CPR PDF Data Extractor")
-st.caption("Upload CPR report PDFs, extract one record from the first page of each two-page entry, review the results, then export to Excel or CSV.")
+st.caption("Upload CPR report PDFs, review the results, then export to Excel or CSV.")
 
-with st.expander("Extraction rules", expanded=False):
+with st.expander("Extraction rules"):
     st.markdown("""
-    - Each entry is assumed to occupy **two pages**.
-    - Only pages **1, 3, 5, 7…** are processed.
-    - One row is created per entry.
-    - Values are OCR suggestions, not verified clinical records. Review and correct the table before exporting.
-    - Blank cells mean the app could not confidently locate a value; do not treat blanks as zero.
-    """)
+- Each entry occupies **two pages**; only pages 1, 3, 5… are read.
+- PDF text is read directly. OCR is used only for scanned pages.
+- **Check** lists fields that could not be read. Blank does not mean zero.
+- Compression Error is left blank on purpose.
+""")
 
 uploads = st.file_uploader("Upload one or more PDF files", type=["pdf"], accept_multiple_files=True)
 
-if uploads:
-    if st.button("Extract data", type="primary"):
-        all_rows, all_logs, errors = [], [], []
-        progress = st.progress(0)
-        for i, upload in enumerate(uploads):
-            try:
-                rows, logs = process_pdf(upload)
-                all_rows.extend(rows)
-                all_logs.extend([f"{upload.name} — {x}" for x in logs])
-            except Exception as exc:
-                errors.append(f"{upload.name}: {exc}")
-            progress.progress((i + 1) / len(uploads))
-        st.session_state["records"] = all_rows
-        st.session_state["logs"] = all_logs
-        st.session_state["errors"] = errors
+if uploads and st.button("Extract data", type="primary"):
+    all_rows, all_logs, errors = [], [], []
+    progress = st.progress(0.0)
+    for i, upload in enumerate(uploads):
+        try:
+            rows, logs = process_pdf(upload)
+            all_rows.extend(rows)
+            all_logs.extend(f"{upload.name}: {x}" for x in logs)
+        except Exception as exc:
+            errors.append(f"{upload.name}: {exc}")
+        progress.progress((i + 1) / len(uploads))
+    st.session_state.update(records=all_rows, logs=all_logs, errors=errors)
 
-if "records" in st.session_state and st.session_state["records"]:
+if st.session_state.get("errors"):
+    st.error("Some files could not be processed:\n\n" + "\n\n".join(st.session_state["errors"]))
+
+if st.session_state.get("records"):
     df = pd.DataFrame(st.session_state["records"], columns=COLUMNS)
     st.subheader(f"Extracted records ({len(df)})")
-    st.info("Click any cell to correct it. Check participant/session filenames and all numerical values against the original PDF before using the data.")
-    edited = st.data_editor(
-        df,
-        use_container_width=True,
-        hide_index=True,
-        num_rows="dynamic",
-        key="review_table",
-        column_config={
-            "Source PDF": st.column_config.TextColumn(disabled=True),
-            "Session / Participant Filename": st.column_config.TextColumn(width="large"),
-        },
-    )
-    csv_bytes = edited.to_csv(index=False).encode("utf-8-sig")
-    xlsx_buffer = io.BytesIO()
-    with pd.ExcelWriter(xlsx_buffer, engine="openpyxl") as writer:
+    st.info("Click a cell to correct it. Verify values against the original PDF.")
+    edited = st.data_editor(df, hide_index=True, num_rows="dynamic", key="review_table")
+
+    xlsx = io.BytesIO()
+    with pd.ExcelWriter(xlsx, engine="openpyxl") as writer:
         edited.to_excel(writer, index=False, sheet_name="CPR Data")
     c1, c2 = st.columns(2)
-    with c1:
-        st.download_button("Download Excel (.xlsx)", xlsx_buffer.getvalue(),
-                           file_name="cpr_extracted_data.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           use_container_width=True)
-    with c2:
-        st.download_button("Download CSV (.csv)", csv_bytes,
-                           file_name="cpr_extracted_data.csv",
-                           mime="text/csv", use_container_width=True)
+    c1.download_button("Download Excel (.xlsx)", xlsx.getvalue(), "cpr_extracted_data.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    c2.download_button("Download CSV (.csv)", edited.to_csv(index=False).encode("utf-8-sig"),
+                       "cpr_extracted_data.csv", "text/csv")
 
-    if st.session_state.get("errors"):
-        st.error("Some files could not be processed:\n\n" + "\n".join(st.session_state["errors"]))
-    with st.expander("OCR diagnostics"):
-        st.caption("Use these previews to troubleshoot extraction. They may contain sensitive participant information; avoid sharing screenshots publicly.")
+    with st.expander("Diagnostics"):
+        st.caption("May contain participant information.")
         for log in st.session_state.get("logs", []):
             st.text(log)
 elif "records" in st.session_state:
-    st.warning("No records were extracted. Check that the PDFs are readable and try again.")
-
-st.divider()
-st.caption("This app runs OCR in the hosting environment. Uploaded PDFs are processed for the current session and are not intentionally saved to a database.")
+    st.warning("No records were extracted.")
